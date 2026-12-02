@@ -1153,7 +1153,16 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
  } completeTiming{i,frameTime(in)};
  const double sx=number(in,kOfxImageEffectPropRenderScale,0),sy=number(in,kOfxImageEffectPropRenderScale,1);
  require(sx>0&&sx<=1&&sy>0&&sy<=1,"Invalid render scale");
- if(sx!=1.||sy!=1.)return renderPreview(e,in,i,sx,sy);
+ if(sx!=1.||sy!=1.){
+  if(!frameIndependentHost())return renderPreview(e,in,i,sx,sy);
+  if(thumbnailRender(in))return renderPreviewPassThrough(e,in,i,"thumbnail");
+  try{return renderPreview(e,in,i,sx,sy);}
+  catch(const std::exception&ex){
+   if(fx->abort(e))throw;
+   adrlog::warn(i.label()+" reduced preview could not be cleaned: "+ex.what());
+   return renderPreviewPassThrough(e,in,i,"host did not supply neighbouring frames");
+  }
+ }
  try{
 #if ADR_HOST_METAL_TRANSPORT
   HostMetalScope transport(in);

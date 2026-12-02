@@ -7,6 +7,32 @@ std::vector<float> previewPixels(Image& image){
  }
  return rgb;
 }
+// Baselight draws Shots view thumbnails without handing over neighbouring
+// frames, so they cannot be cleaned. Show the source picture there; dust is
+// not visible at thumbnail size. Used for thumbnail renders, and as a fallback
+// when the host cannot supply a temporal neighbour for a reduced preview.
+OfxStatus renderPreviewPassThrough(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&i,const char*why){
+#if ADR_HOST_METAL_TRANSPORT
+ HostMetalScope transport(in);
+#elif ADR_HOST_GPU_TRANSPORT
+ HostGpuScope transport(in);
+#endif
+ const int time=frameTime(in);
+ Image source(i.source,time,e,"pass-through preview source",true),output(i.output,time,e,"pass-through preview output",true);
+ noteOutputGeometry(i,source,output,"pass-through preview output");
+ auto window=renderWindow(e,in,output.b);
+ window={std::max(window[0],output.b[0]),std::max(window[1],output.b[1]),std::min(window[2],output.b[2]),std::min(window[3],output.b[3])};
+ require(window[2]>window[0]&&window[3]>window[1],"Preview render window outside the output image");
+ require(!fx->abort(e),"Preview render aborted",kOfxStatFailed);
+ const auto pixels=previewPixels(source);
+ writeOutput(source,output,window,pixels.data());
+ output.publish(window);
+ if(persistentMessages)persistentMessages->clearPersistentMessage(e);
+ static std::atomic<int> logged{0};
+ if(logged.fetch_add(1)<5)adrlog::info(i.label()+" preview frame "+std::to_string(time)+" shown uncleaned ("+why+")");
+ return kOfxStatOK;
+}
+bool thumbnailRender(OfxPropertySetHandle in){int v=0;return prop->propGetInt(in,kOfxImageEffectPropThumbnailRender,0,&v)==kOfxStatOK&&v!=0;}
 OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&i,double sx,double sy){
 #if ADR_HOST_METAL_TRANSPORT
  HostMetalScope transport(in);
