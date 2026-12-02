@@ -17,7 +17,7 @@
 | --- | --- | --- |
 | Output geometry fix (`b4d1500`) | Verified | Untested |
 | Frame-independent windowed cleaning (`323889f`) | Verified: renders, scrubbing stable, good result | Untested |
-| Thumbnail pass-through (`8648dfa`) | Built, not yet confirmed | Untested |
+| Thumbnail pass-through (`8648dfa`) | Verified | Untested |
 | VRAM arbitration | **Not implemented** | Required |
 | CUDA device selection from Baselight | Not applicable (Metal) | **Not implemented** |
 
