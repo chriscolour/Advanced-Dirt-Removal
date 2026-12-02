@@ -7,6 +7,32 @@ std::vector<float> previewPixels(Image& image){
  }
  return rgb;
 }
+// Baselight draws Shots view thumbnails without handing over neighbouring
+// frames, so they cannot be cleaned. Show the source picture there; dust is
+// not visible at thumbnail size. Used for thumbnail renders, and as a fallback
+// when the host cannot supply a temporal neighbour for a reduced preview.
+OfxStatus renderPreviewPassThrough(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&i,const char*why){
+#if ADR_HOST_METAL_TRANSPORT
+ HostMetalScope transport(in);
+#elif ADR_HOST_GPU_TRANSPORT
+ HostGpuScope transport(in);
+#endif
+ const int time=frameTime(in);
+ Image source(i.source,time,e,"pass-through preview source",true),output(i.output,time,e,"pass-through preview output",true);
+ noteOutputGeometry(i,source,output,"pass-through preview output");
+ auto window=renderWindow(e,in,output.b);
+ window={std::max(window[0],output.b[0]),std::max(window[1],output.b[1]),std::min(window[2],output.b[2]),std::min(window[3],output.b[3])};
+ require(window[2]>window[0]&&window[3]>window[1],"Preview render window outside the output image");
+ require(!fx->abort(e),"Preview render aborted",kOfxStatFailed);
+ const auto pixels=previewPixels(source);
+ writeOutput(source,output,window,pixels.data());
+ output.publish(window);
+ if(persistentMessages)persistentMessages->clearPersistentMessage(e);
+ static std::atomic<int> logged{0};
+ if(logged.fetch_add(1)<5)adrlog::info(i.label()+" preview frame "+std::to_string(time)+" shown uncleaned ("+why+")");
+ return kOfxStatOK;
+}
+bool thumbnailRender(OfxPropertySetHandle in){int v=0;return prop->propGetInt(in,kOfxImageEffectPropThumbnailRender,0,&v)==kOfxStatOK&&v!=0;}
 OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&i,double sx,double sy){
 #if ADR_HOST_METAL_TRANSPORT
  HostMetalScope transport(in);
@@ -30,8 +56,10 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
  }
  Image source(i.source,time,e,"preview source",true),output(i.output,time,e,"preview output",true);
  const int w=source.width(),h=source.height();
- require(source.b==output.b&&source.channels==output.channels,"Preview output geometry/components differ");
- const auto window=renderWindow(e,in,source.b);
+ noteOutputGeometry(i,source,output,"preview output");
+ auto window=renderWindow(e,in,output.b);
+ window={std::max(window[0],output.b[0]),std::max(window[1],output.b[1]),std::min(window[2],output.b[2]),std::min(window[3],output.b[3])};
+ require(window[2]>window[0]&&window[3]>window[1],"Preview render window outside the output image");
  OfxRectD rod;check(fx->clipGetRegionOfDefinition(i.source,time,&rod),"Preview canonical source RoD");OfxPropertySetHandle clipProps=nullptr;check(fx->clipGetPropertySet(i.source,&clipProps),"Preview source properties");
  double par=1.;if(prop->propGetDouble(clipProps,kOfxImagePropPixelAspectRatio,0,&par)!=kOfxStatOK)par=1.;
  require(std::isfinite(par)&&par>0,"Invalid preview pixel aspect");
@@ -78,7 +106,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
   auto pad=[&](const std::vector<float>&rgb){std::vector<float> v(size_t(pw)*ph*3);for(int y=0;y<ph;++y)for(int x=0;x<pw;++x)for(int c=0;c<3;++c)v[(size_t(y)*pw+x)*3+c]=rgb[(size_t(std::min(y,h-1))*w+std::min(x,w-1))*3+c];return v;};
   if(settings.encoding)controls.extended_range=1;
   if(controls.limit_spot_size)controls.largest_spot=std::clamp(int(std::lround(controls.largest_spot*std::sqrt(sx*sy))),1,256);
-  if(spanishWindow(e,time)){range[0]=std::max(range[0],time-kSpanishBack);range[1]=std::min(range[1],time+kSpanishAhead);}
+  if(windowedRender(e,time)){range[0]=std::max(range[0],time-kSpanishBack);range[1]=std::min(range[1],time+kSpanishAhead);}
   char error[2048]={};std::unique_ptr<adr_sequence,decltype(&adr_sequence_destroy)> sequence(adr_sequence_create(context(),&controls,pw,ph,range[1]-range[0]+1,error,sizeof error),adr_sequence_destroy);
   require(bool(sequence),std::string("Preview sequence: ")+error,kOfxStatFailed);
   std::vector<float> repaired(size_t(pw)*ph*3),linear;
@@ -112,10 +140,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
  finish(settings,time,w,h,original,clean.data(),matte,haveMask,mm,ms,painted?&layers:nullptr,finished);
  for(float v:finished){require(finiteBits(v),"Nonfinite preview output");if(output.depth==PixelDepth::Half)(void)encodeHalf(v);}
  require(!fx->abort(e),"Preview render aborted",kOfxStatFailed);
- for(int y=window[1];y<window[3];++y)for(int x=window[0];x<window[2];++x){const int row=source.b[3]-1-y,col=x-source.b[0];
-  for(int c=0;c<3;++c)output.write(col,row,c,finished[(size_t(row)*w+col)*3+c]);
-  if(output.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(col,row,3),source.sample(col,row,3),size_t(source.sampleBytes));else output.write(col,row,3,source.read(col,row,3));}
- }
+ writeOutput(source,output,window,finished.data());
  output.publish(window);
  if(persistentMessages)persistentMessages->clearPersistentMessage(e);
  adrlog::info(i.label()+" preview frame "+std::to_string(time)+" complete "+std::to_string(w)+"x"+std::to_string(h)+" (native history and recovery files unchanged)");

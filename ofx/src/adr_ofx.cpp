@@ -20,6 +20,9 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
 #include <tuple>
 #include <fstream>
 #include <iomanip>
@@ -148,6 +151,16 @@ int integer(OfxPropertySetHandle p,const char*k,int i=0){int v=0;check(prop->pro
 double number(OfxPropertySetHandle p,const char*k,int i=0){double v=0;check(prop->propGetDouble(p,k,i,&v),k);require(std::isfinite(v),std::string("nonfinite property ")+k);return v;}
 void si(OfxPropertySetHandle p,const char*k,int v){check(prop->propSetInt(p,k,0,v),k);}
 void ss(OfxPropertySetHandle p,const char*k,const char*v,int i=0){check(prop->propSetString(p,k,i,v),k);}
+// OFX defaults a double parameter's increment to 1. Resolve ignores it, but
+// hosts that step sliders by it (Baselight) then only reach the two ends of a
+// 0..1 control. Step by about a hundredth of the displayed range.
+void doubleSteps(OfxPropertySetHandle p,double lo,double hi){
+ const double range=hi-lo;if(!(range>0)||!std::isfinite(range))return;
+ const int exponent=int(std::floor(std::log10(range)))-2;
+ const double step=std::pow(10.,exponent);const int digits=std::max(0,-exponent);
+ prop->propSetDouble(p,kOfxParamPropIncrement,0,step);prop->propSetInt(p,kOfxParamPropDigits,0,digits);
+ prop->propSetString(p,kOfxParamPropDoubleType,0,kOfxParamDoubleTypePlain);
+}
 OfxPropertySetHandle properties(OfxImageEffectHandle e){OfxPropertySetHandle p;check(fx->getPropertySet(e,&p),"effect properties");return p;}
 int frameTime(OfxPropertySetHandle p){double t=number(p,kOfxPropTime);require(t==std::round(t)&&std::abs(t)<=1e9,"fractional frame times are unsupported");return int(t);}
 // GetFramesNeeded only guarantees time. Without an optional scale, declare
@@ -442,6 +455,7 @@ Instance& instance(OfxImageEffectHandle e){void*p=nullptr;check(prop->propGetPoi
 void updateRecoveryEnabled(Instance&);
 void refreshRecoveryUI(OfxImageEffectHandle);
 bool paintHost();
+bool frameIndependentHost();
 std::array<int,2> sourceRange(Instance&);
 #include "paint_ui.h"
 #include "cleaning_profiles.h"
@@ -546,6 +560,7 @@ void logStartup(){
  adrlog::info("plugin binary: "+adrlog::pluginPath());
  adrlog::info("shared cleaned-frame cache budget: "+std::to_string(frame_cache::shared().capacity()>>20)+" MiB (ADR_FRAME_CACHE_MB overrides; 0 disables)");
  adrlog::info("host: "+hostText(kOfxPropName)+" / "+hostText(kOfxPropLabel)+" "+hostText(kOfxPropVersionLabel)+" ("+std::to_string(version[0])+"."+std::to_string(version[1])+"."+std::to_string(version[2])+"), process "+adrlog::executablePath());
+ if(frameIndependentHost())adrlog::info("frame-independent rendering: each frame is cleaned from its own window of neighbouring frames (no motion history between renders)");
  char memory[32];std::snprintf(memory,sizeof memory,"%.1f GB RAM",adrlog::memoryGiB());
  adrlog::info("system: "+adrlog::osName()+"; "+adrlog::cpuName()+", "+std::to_string(std::thread::hardware_concurrency())+" threads, "+memory);
  adrlog::info("environment overrides: "+adrlog::overrides());
@@ -648,7 +663,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
   if(x.kind==ExtraChoice){for(int k=0;k<x.count;++k)ss(p,kOfxParamPropChoiceOption,x.choices[k],k);si(p,kOfxParamPropDefault,int(x.initial));}
   else if(x.kind==ExtraBool)si(p,kOfxParamPropDefault,int(x.initial));
   else if(x.kind==ExtraInt){if(!std::strcmp(x.name,"recovery_request")){si(p,kOfxParamPropSecret,1);si(p,kOfxParamPropEvaluateOnChange,1);}si(p,kOfxParamPropDefault,int(x.initial));for(auto k:{kOfxParamPropMin,kOfxParamPropDisplayMin})si(p,k,int(x.minimum));for(auto k:{kOfxParamPropMax,kOfxParamPropDisplayMax})si(p,k,int(x.maximum));}
-  else if(x.kind==ExtraDouble){for(auto v:{std::make_pair(kOfxParamPropDefault,x.initial),{kOfxParamPropMin,x.minimum},{kOfxParamPropMax,x.maximum},{kOfxParamPropDisplayMin,x.minimum},{kOfxParamPropDisplayMax,x.maximum}})check(prop->propSetDouble(p,v.first,0,v.second),"extra range");}
+  else if(x.kind==ExtraDouble){for(auto v:{std::make_pair(kOfxParamPropDefault,x.initial),{kOfxParamPropMin,x.minimum},{kOfxParamPropMax,x.maximum},{kOfxParamPropDisplayMin,x.minimum},{kOfxParamPropDisplayMax,x.maximum}})check(prop->propSetDouble(p,v.first,0,v.second),"extra range");doubleSteps(p,x.minimum,x.maximum);}
   else if(x.kind==ExtraString){
    const bool defaultStatus=!std::strcmp(x.name,"cleaning_default_status");
    const bool status=!std::strcmp(x.name,"recovery_status")||defaultStatus;
@@ -696,7 +711,7 @@ void definePages(OfxParamSetHandle ps,bool paintHost){
 }
 // Display order is independent of controls[]: that array also keys recovery caches.
 void defineCleaningControl(OfxParamSetHandle ps,const Control&c,const char*parent){
- OfxPropertySetHandle p;check(params->paramDefine(ps,c.boolean?kOfxParamTypeBoolean:c.choices?kOfxParamTypeChoice:c.integral?kOfxParamTypeInteger:kOfxParamTypeDouble,c.name,&p),"define control");ss(p,kOfxPropLabel,c.label);if(parent)ss(p,kOfxParamPropParent,parent);if(!std::strcmp(c.name,"enabled"))si(p,kOfxParamPropSecret,1);if(c.hint)ss(p,kOfxParamPropHint,c.hint);si(p,kOfxParamPropAnimates,0);if(c.boolean||c.integral){si(p,kOfxParamPropDefault,int(c.initial));if(c.choices){for(int index=0;index<=int(c.maximum);++index)ss(p,kOfxParamPropChoiceOption,c.choices[index],index);}else if(c.integral){for(auto key:{kOfxParamPropMin,kOfxParamPropDisplayMin})si(p,key,c.minimum);for(auto key:{kOfxParamPropMax,kOfxParamPropDisplayMax})si(p,key,int(c.maximum));}}else{for(auto v:{std::make_pair(kOfxParamPropDefault,c.initial),{kOfxParamPropMin,0.},{kOfxParamPropMax,c.maximum},{kOfxParamPropDisplayMin,0.},{kOfxParamPropDisplayMax,c.maximum}})check(prop->propSetDouble(p,v.first,0,v.second),"control range");}
+ OfxPropertySetHandle p;check(params->paramDefine(ps,c.boolean?kOfxParamTypeBoolean:c.choices?kOfxParamTypeChoice:c.integral?kOfxParamTypeInteger:kOfxParamTypeDouble,c.name,&p),"define control");ss(p,kOfxPropLabel,c.label);if(parent)ss(p,kOfxParamPropParent,parent);if(!std::strcmp(c.name,"enabled"))si(p,kOfxParamPropSecret,1);if(c.hint)ss(p,kOfxParamPropHint,c.hint);si(p,kOfxParamPropAnimates,0);if(c.boolean||c.integral){si(p,kOfxParamPropDefault,int(c.initial));if(c.choices){for(int index=0;index<=int(c.maximum);++index)ss(p,kOfxParamPropChoiceOption,c.choices[index],index);}else if(c.integral){for(auto key:{kOfxParamPropMin,kOfxParamPropDisplayMin})si(p,key,c.minimum);for(auto key:{kOfxParamPropMax,kOfxParamPropDisplayMax})si(p,key,int(c.maximum));}}else{for(auto v:{std::make_pair(kOfxParamPropDefault,c.initial),{kOfxParamPropMin,0.},{kOfxParamPropMax,c.maximum},{kOfxParamPropDisplayMin,0.},{kOfxParamPropDisplayMax,c.maximum}})check(prop->propSetDouble(p,v.first,0,v.second),"control range");doubleSteps(p,0.,c.maximum);}
 }
 void defineControlPresentation(OfxParamSetHandle ps){
  if(!paintHost()){
@@ -818,6 +833,20 @@ bool spanishWindow(OfxImageEffectHandle e,int time){
  auto&i=instance(e);
  return paintHost()&&paint_ui::getInt(e,"paint_source_kind")==0&&!i.prepareRequested&&readSettings(i,time).maskMode==2;
 }
+// Hosts that render every frame in a fresh instance, in any order and often in
+// another process (Baselight), cannot use motion history from earlier renders
+// and must be told every frame a render reads. Each frame is cleaned from its
+// own fixed window of neighbouring frames, the same way as Spanish frames.
+// ADR_FRAME_INDEPENDENT=1 forces this mode in any host, =0 turns it off.
+bool frameIndependentHost(){
+ static const bool on=[]{
+  if(const char*v=std::getenv("ADR_FRAME_INDEPENDENT"))return std::strcmp(v,"0")!=0;
+  std::string n=hostText(kOfxPropName)+" "+hostText(kOfxPropLabel);for(char&c:n)c=char(std::tolower((unsigned char)c));
+  return n.find("baselight")!=std::string::npos||n.find("filmlight")!=std::string::npos;
+ }();
+ return on;
+}
+bool windowedRender(OfxImageEffectHandle e,int time){return frameIndependentHost()||spanishWindow(e,time);}
 // Key of a cleaned frame in the shared cache (the engine picture, without strokes).
 std::string cleanKeyFor(Instance&i,const std::string&identity,const std::array<int,2>&range,int w,int h,int encoding,bool windowed,int time){
  std::ostringstream ck;ck<<i.id<<'|'<<i.generation<<'|'<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<"|enc"<<encoding<<(windowed?"|spanish-window":"")<<"|frame"<<time;return ck.str();
@@ -1086,6 +1115,44 @@ void finish(const Settings&s,int time,int w,int h,const std::vector<float>&src,c
  }});
 }
 #include "prepare_shot.h"
+// Hosts such as Baselight may hand an output image whose bounds or components
+// differ from the source (RGB source into an RGBA output, or a different
+// region). Log the geometry once per instance so it can be diagnosed.
+void noteOutputGeometry(Instance&i,const Image&source,const Image&output,const char*role){
+ if(source.b==output.b&&source.channels==output.channels)return;
+ static std::mutex m;static std::set<int> seen;{std::lock_guard<std::mutex> lock(m);if(!seen.insert(i.id).second)return;}
+ std::ostringstream s;s<<i.label()<<" "<<role<<" geometry differs: source bounds "<<source.b[0]<<","<<source.b[1]<<","<<source.b[2]<<","<<source.b[3]<<" channels "<<source.channels
+  <<", output bounds "<<output.b[0]<<","<<output.b[1]<<","<<output.b[2]<<","<<output.b[3]<<" channels "<<output.channels<<"; writing the overlap, black outside the source";
+ adrlog::info(s.str());
+}
+// Write packed top-down RGB in source geometry to the output, per absolute
+// pixel inside the render window. Alpha comes from the source when it has one,
+// otherwise 1. Output pixels outside the source are transparent black.
+void writeOutput(const Image&source,const Image&output,const std::array<int,4>&window,const float*pixels){
+ const int w=source.width();
+ const bool sameLayout=source.b==output.b&&source.channels==output.channels;
+ const bool fastFloat=sameLayout&&output.depth==PixelDepth::Float&&source.depth==PixelDepth::Float;
+ parallelRows(window[3]-window[1],[&](int r0,int r1){
+  for(int y=window[1]+r0;y<window[1]+r1;++y){
+   const int outRow=output.b[3]-1-y;const bool inY=y>=source.b[1]&&y<source.b[3];const int srcRow=source.b[3]-1-y;
+   if(fastFloat){
+    float*out=reinterpret_cast<float*>(output.row(outRow));const float*src=reinterpret_cast<const float*>(source.row(srcRow));const int ch=output.channels;
+    for(int x=window[0];x<window[2];++x){const int col=x-source.b[0];const float*p=&pixels[(size_t(srcRow)*w+col)*3];float*q=out+size_t(col)*ch;q[0]=p[0];q[1]=p[1];q[2]=p[2];if(ch==4)q[3]=src[size_t(col)*4+3];}
+    continue;
+   }
+   for(int x=window[0];x<window[2];++x){
+    const int oc=x-output.b[0];
+    if(!inY||x<source.b[0]||x>=source.b[2]){for(int c=0;c<output.channels;++c)output.write(oc,outRow,c,0.f);continue;}
+    const int col=x-source.b[0];
+    for(int c=0;c<3;++c)output.write(oc,outRow,c,pixels[(size_t(srcRow)*w+col)*3+c]);
+    if(output.channels==4){
+     if(source.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(oc,outRow,3),source.sample(col,srcRow,3),size_t(source.sampleBytes));else output.write(oc,outRow,3,source.read(col,srcRow,3));}
+     else output.write(oc,outRow,3,1.f);
+    }
+   }
+  }
+ });
+}
 #include "preview_render.h"
 OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
  auto&i=instance(e);
@@ -1096,7 +1163,16 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
  } completeTiming{i,frameTime(in)};
  const double sx=number(in,kOfxImageEffectPropRenderScale,0),sy=number(in,kOfxImageEffectPropRenderScale,1);
  require(sx>0&&sx<=1&&sy>0&&sy<=1,"Invalid render scale");
- if(sx!=1.||sy!=1.)return renderPreview(e,in,i,sx,sy);
+ if(sx!=1.||sy!=1.){
+  if(!frameIndependentHost())return renderPreview(e,in,i,sx,sy);
+  if(thumbnailRender(in))return renderPreviewPassThrough(e,in,i,"thumbnail");
+  try{return renderPreview(e,in,i,sx,sy);}
+  catch(const std::exception&ex){
+   if(fx->abort(e))throw;
+   adrlog::warn(i.label()+" reduced preview could not be cleaned: "+ex.what());
+   return renderPreviewPassThrough(e,in,i,"host did not supply neighbouring frames");
+  }
+ }
  try{
 #if ADR_HOST_METAL_TRANSPORT
   HostMetalScope transport(in);
@@ -1111,12 +1187,14 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   Image source(i.source,time,e,"current");
   const double currentFetchMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetchStart).count();
   Image output(i.output,time,e,"output");int w=source.width(),h=source.height();
-  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");require(source.b==output.b&&source.channels==output.channels,"output geometry/components differ");
-  auto window=renderWindow(e,in,source.b);
+  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");noteOutputGeometry(i,source,output,"output");
+  auto window=renderWindow(e,in,output.b);
+  window={std::max(window[0],output.b[0]),std::max(window[1],output.b[1]),std::min(window[2],output.b[2]),std::min(window[3],output.b[3])};
+  require(window[2]>window[0]&&window[3]>window[1],"render window outside the output image");
   std::string identity;adr_controls c=readControls(i,time,identity);const Settings st=readSettings(i,time);if(st.encoding)c.extended_range=1;
   if(i.prepareRequested)prepareShot(e,i);
   // Windowed Spanish output is kept apart from full-shot output in the shared cache.
-  const bool windowed=spanishWindow(e,time);i.frameW=w;i.frameH=h;
+  const bool windowed=windowedRender(e,time);i.frameW=w;i.frameH=h;
   std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"");
   const int sourceKind=paint_ui::getInt(e,"paint_source_kind");
   const bool prepared=sourceKind!=0;
@@ -1369,18 +1447,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   require(valid.load(),"nonfinite or unrepresentable repaired output");
   require(!fx->abort(e),"render aborted",kOfxStatFailed);
   const auto tw=std::chrono::steady_clock::now();
-  const bool fastFloat=output.depth==PixelDepth::Float&&source.depth==PixelDepth::Float;
-  parallelRows(window[3]-window[1],[&](int r0,int r1){
-   for(int y=window[1]+r0;y<window[1]+r1;++y){
-    const int row=source.b[3]-1-y;
-    if(fastFloat){
-     float*out=reinterpret_cast<float*>(output.row(row));const float*src=reinterpret_cast<const float*>(source.row(row));const int ch=output.channels;
-     for(int x=window[0];x<window[2];++x){const int col=x-source.b[0];const float*p=&pixels[(size_t(row)*w+col)*3];float*q=out+size_t(col)*ch;q[0]=p[0];q[1]=p[1];q[2]=p[2];if(ch==4)q[3]=src[size_t(col)*4+3];}
-    }else{
-     for(int x=window[0];x<window[2];++x){int col=x-source.b[0];for(int ch=0;ch<3;++ch)output.write(col,row,ch,pixels[(size_t(row)*w+col)*3+ch]);if(output.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(col,row,3),source.sample(col,row,3),size_t(source.sampleBytes));else output.write(col,row,3,source.read(col,row,3));}}
-    }
-   }
-  });
+  writeOutput(source,output,window,pixels);
   output.publish(window);
   completeTiming.success=true;
   trace(&i,time-range[0],-1,"write",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tw).count());
@@ -1517,7 +1584,8 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
   const int t=frameTime(in);auto&i=instance(e);const auto r=sourceRange(i);
   double v[2]={double(t),double(t)};
   if(t>=r[0]&&t<=r[1]&&(i.prepareRequested||(paint_ui::getInt(e,"paint_source_kind")==0&&!untouchedSpanish(e,t)))){
-   if(spanishWindow(e,t)){if(!nativeScale(in)||!spanishCleanCached(e,t)){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}}
+   if(frameIndependentHost()){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}
+   else if(spanishWindow(e,t)){if(!nativeScale(in)||!spanishCleanCached(e,t)){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}}
    else{v[0]=r[0];v[1]=i.prepareRequested||i.calculateRequested||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running?r[1]:std::min(r[1],t+4);}
   }
   {const double now[2]={double(t),double(t)};prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Original",2,now);}
