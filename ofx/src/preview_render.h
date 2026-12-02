@@ -30,8 +30,10 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
  }
  Image source(i.source,time,e,"preview source",true),output(i.output,time,e,"preview output",true);
  const int w=source.width(),h=source.height();
- require(source.b==output.b&&source.channels==output.channels,"Preview output geometry/components differ");
- const auto window=renderWindow(e,in,source.b);
+ noteOutputGeometry(i,source,output,"preview output");
+ auto window=renderWindow(e,in,output.b);
+ window={std::max(window[0],output.b[0]),std::max(window[1],output.b[1]),std::min(window[2],output.b[2]),std::min(window[3],output.b[3])};
+ require(window[2]>window[0]&&window[3]>window[1],"Preview render window outside the output image");
  OfxRectD rod;check(fx->clipGetRegionOfDefinition(i.source,time,&rod),"Preview canonical source RoD");OfxPropertySetHandle clipProps=nullptr;check(fx->clipGetPropertySet(i.source,&clipProps),"Preview source properties");
  double par=1.;if(prop->propGetDouble(clipProps,kOfxImagePropPixelAspectRatio,0,&par)!=kOfxStatOK)par=1.;
  require(std::isfinite(par)&&par>0,"Invalid preview pixel aspect");
@@ -112,10 +114,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
  finish(settings,time,w,h,original,clean.data(),matte,haveMask,mm,ms,painted?&layers:nullptr,finished);
  for(float v:finished){require(finiteBits(v),"Nonfinite preview output");if(output.depth==PixelDepth::Half)(void)encodeHalf(v);}
  require(!fx->abort(e),"Preview render aborted",kOfxStatFailed);
- for(int y=window[1];y<window[3];++y)for(int x=window[0];x<window[2];++x){const int row=source.b[3]-1-y,col=x-source.b[0];
-  for(int c=0;c<3;++c)output.write(col,row,c,finished[(size_t(row)*w+col)*3+c]);
-  if(output.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(col,row,3),source.sample(col,row,3),size_t(source.sampleBytes));else output.write(col,row,3,source.read(col,row,3));}
- }
+ writeOutput(source,output,window,finished.data());
  output.publish(window);
  if(persistentMessages)persistentMessages->clearPersistentMessage(e);
  adrlog::info(i.label()+" preview frame "+std::to_string(time)+" complete "+std::to_string(w)+"x"+std::to_string(h)+" (native history and recovery files unchanged)");

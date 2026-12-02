@@ -20,6 +20,9 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
 #include <tuple>
 #include <fstream>
 #include <iomanip>
@@ -1086,6 +1089,44 @@ void finish(const Settings&s,int time,int w,int h,const std::vector<float>&src,c
  }});
 }
 #include "prepare_shot.h"
+// Hosts such as Baselight may hand an output image whose bounds or components
+// differ from the source (RGB source into an RGBA output, or a different
+// region). Log the geometry once per instance so it can be diagnosed.
+void noteOutputGeometry(Instance&i,const Image&source,const Image&output,const char*role){
+ if(source.b==output.b&&source.channels==output.channels)return;
+ static std::mutex m;static std::set<int> seen;{std::lock_guard<std::mutex> lock(m);if(!seen.insert(i.id).second)return;}
+ std::ostringstream s;s<<i.label()<<" "<<role<<" geometry differs: source bounds "<<source.b[0]<<","<<source.b[1]<<","<<source.b[2]<<","<<source.b[3]<<" channels "<<source.channels
+  <<", output bounds "<<output.b[0]<<","<<output.b[1]<<","<<output.b[2]<<","<<output.b[3]<<" channels "<<output.channels<<"; writing the overlap, black outside the source";
+ adrlog::info(s.str());
+}
+// Write packed top-down RGB in source geometry to the output, per absolute
+// pixel inside the render window. Alpha comes from the source when it has one,
+// otherwise 1. Output pixels outside the source are transparent black.
+void writeOutput(const Image&source,const Image&output,const std::array<int,4>&window,const float*pixels){
+ const int w=source.width();
+ const bool sameLayout=source.b==output.b&&source.channels==output.channels;
+ const bool fastFloat=sameLayout&&output.depth==PixelDepth::Float&&source.depth==PixelDepth::Float;
+ parallelRows(window[3]-window[1],[&](int r0,int r1){
+  for(int y=window[1]+r0;y<window[1]+r1;++y){
+   const int outRow=output.b[3]-1-y;const bool inY=y>=source.b[1]&&y<source.b[3];const int srcRow=source.b[3]-1-y;
+   if(fastFloat){
+    float*out=reinterpret_cast<float*>(output.row(outRow));const float*src=reinterpret_cast<const float*>(source.row(srcRow));const int ch=output.channels;
+    for(int x=window[0];x<window[2];++x){const int col=x-source.b[0];const float*p=&pixels[(size_t(srcRow)*w+col)*3];float*q=out+size_t(col)*ch;q[0]=p[0];q[1]=p[1];q[2]=p[2];if(ch==4)q[3]=src[size_t(col)*4+3];}
+    continue;
+   }
+   for(int x=window[0];x<window[2];++x){
+    const int oc=x-output.b[0];
+    if(!inY||x<source.b[0]||x>=source.b[2]){for(int c=0;c<output.channels;++c)output.write(oc,outRow,c,0.f);continue;}
+    const int col=x-source.b[0];
+    for(int c=0;c<3;++c)output.write(oc,outRow,c,pixels[(size_t(srcRow)*w+col)*3+c]);
+    if(output.channels==4){
+     if(source.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(oc,outRow,3),source.sample(col,srcRow,3),size_t(source.sampleBytes));else output.write(oc,outRow,3,source.read(col,srcRow,3));}
+     else output.write(oc,outRow,3,1.f);
+    }
+   }
+  }
+ });
+}
 #include "preview_render.h"
 OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
  auto&i=instance(e);
@@ -1111,8 +1152,10 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   Image source(i.source,time,e,"current");
   const double currentFetchMs=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-fetchStart).count();
   Image output(i.output,time,e,"output");int w=source.width(),h=source.height();
-  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");require(source.b==output.b&&source.channels==output.channels,"output geometry/components differ");
-  auto window=renderWindow(e,in,source.b);
+  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");noteOutputGeometry(i,source,output,"output");
+  auto window=renderWindow(e,in,output.b);
+  window={std::max(window[0],output.b[0]),std::max(window[1],output.b[1]),std::min(window[2],output.b[2]),std::min(window[3],output.b[3])};
+  require(window[2]>window[0]&&window[3]>window[1],"render window outside the output image");
   std::string identity;adr_controls c=readControls(i,time,identity);const Settings st=readSettings(i,time);if(st.encoding)c.extended_range=1;
   if(i.prepareRequested)prepareShot(e,i);
   // Windowed Spanish output is kept apart from full-shot output in the shared cache.
@@ -1369,18 +1412,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   require(valid.load(),"nonfinite or unrepresentable repaired output");
   require(!fx->abort(e),"render aborted",kOfxStatFailed);
   const auto tw=std::chrono::steady_clock::now();
-  const bool fastFloat=output.depth==PixelDepth::Float&&source.depth==PixelDepth::Float;
-  parallelRows(window[3]-window[1],[&](int r0,int r1){
-   for(int y=window[1]+r0;y<window[1]+r1;++y){
-    const int row=source.b[3]-1-y;
-    if(fastFloat){
-     float*out=reinterpret_cast<float*>(output.row(row));const float*src=reinterpret_cast<const float*>(source.row(row));const int ch=output.channels;
-     for(int x=window[0];x<window[2];++x){const int col=x-source.b[0];const float*p=&pixels[(size_t(row)*w+col)*3];float*q=out+size_t(col)*ch;q[0]=p[0];q[1]=p[1];q[2]=p[2];if(ch==4)q[3]=src[size_t(col)*4+3];}
-    }else{
-     for(int x=window[0];x<window[2];++x){int col=x-source.b[0];for(int ch=0;ch<3;++ch)output.write(col,row,ch,pixels[(size_t(row)*w+col)*3+ch]);if(output.channels==4){if(output.depth==source.depth)std::memcpy(output.sample(col,row,3),source.sample(col,row,3),size_t(source.sampleBytes));else output.write(col,row,3,source.read(col,row,3));}}
-    }
-   }
-  });
+  writeOutput(source,output,window,pixels);
   output.publish(window);
   completeTiming.success=true;
   trace(&i,time-range[0],-1,"write",std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-tw).count());
