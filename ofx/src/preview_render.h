@@ -80,7 +80,7 @@ OfxStatus renderPreview(OfxImageEffectHandle e,OfxPropertySetHandle in,Instance&
   auto pad=[&](const std::vector<float>&rgb){std::vector<float> v(size_t(pw)*ph*3);for(int y=0;y<ph;++y)for(int x=0;x<pw;++x)for(int c=0;c<3;++c)v[(size_t(y)*pw+x)*3+c]=rgb[(size_t(std::min(y,h-1))*w+std::min(x,w-1))*3+c];return v;};
   if(settings.encoding)controls.extended_range=1;
   if(controls.limit_spot_size)controls.largest_spot=std::clamp(int(std::lround(controls.largest_spot*std::sqrt(sx*sy))),1,256);
-  if(spanishWindow(e,time)){range[0]=std::max(range[0],time-kSpanishBack);range[1]=std::min(range[1],time+kSpanishAhead);}
+  if(windowedRender(e,time)){range[0]=std::max(range[0],time-kSpanishBack);range[1]=std::min(range[1],time+kSpanishAhead);}
   char error[2048]={};std::unique_ptr<adr_sequence,decltype(&adr_sequence_destroy)> sequence(adr_sequence_create(context(),&controls,pw,ph,range[1]-range[0]+1,error,sizeof error),adr_sequence_destroy);
   require(bool(sequence),std::string("Preview sequence: ")+error,kOfxStatFailed);
   std::vector<float> repaired(size_t(pw)*ph*3),linear;

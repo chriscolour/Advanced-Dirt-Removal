@@ -445,6 +445,7 @@ Instance& instance(OfxImageEffectHandle e){void*p=nullptr;check(prop->propGetPoi
 void updateRecoveryEnabled(Instance&);
 void refreshRecoveryUI(OfxImageEffectHandle);
 bool paintHost();
+bool frameIndependentHost();
 std::array<int,2> sourceRange(Instance&);
 #include "paint_ui.h"
 #include "cleaning_profiles.h"
@@ -549,6 +550,7 @@ void logStartup(){
  adrlog::info("plugin binary: "+adrlog::pluginPath());
  adrlog::info("shared cleaned-frame cache budget: "+std::to_string(frame_cache::shared().capacity()>>20)+" MiB (ADR_FRAME_CACHE_MB overrides; 0 disables)");
  adrlog::info("host: "+hostText(kOfxPropName)+" / "+hostText(kOfxPropLabel)+" "+hostText(kOfxPropVersionLabel)+" ("+std::to_string(version[0])+"."+std::to_string(version[1])+"."+std::to_string(version[2])+"), process "+adrlog::executablePath());
+ if(frameIndependentHost())adrlog::info("frame-independent rendering: each frame is cleaned from its own window of neighbouring frames (no motion history between renders)");
  char memory[32];std::snprintf(memory,sizeof memory,"%.1f GB RAM",adrlog::memoryGiB());
  adrlog::info("system: "+adrlog::osName()+"; "+adrlog::cpuName()+", "+std::to_string(std::thread::hardware_concurrency())+" threads, "+memory);
  adrlog::info("environment overrides: "+adrlog::overrides());
@@ -821,6 +823,20 @@ bool spanishWindow(OfxImageEffectHandle e,int time){
  auto&i=instance(e);
  return paintHost()&&paint_ui::getInt(e,"paint_source_kind")==0&&!i.prepareRequested&&readSettings(i,time).maskMode==2;
 }
+// Hosts that render every frame in a fresh instance, in any order and often in
+// another process (Baselight), cannot use motion history from earlier renders
+// and must be told every frame a render reads. Each frame is cleaned from its
+// own fixed window of neighbouring frames, the same way as Spanish frames.
+// ADR_FRAME_INDEPENDENT=1 forces this mode in any host, =0 turns it off.
+bool frameIndependentHost(){
+ static const bool on=[]{
+  if(const char*v=std::getenv("ADR_FRAME_INDEPENDENT"))return std::strcmp(v,"0")!=0;
+  std::string n=hostText(kOfxPropName)+" "+hostText(kOfxPropLabel);for(char&c:n)c=char(std::tolower((unsigned char)c));
+  return n.find("baselight")!=std::string::npos||n.find("filmlight")!=std::string::npos;
+ }();
+ return on;
+}
+bool windowedRender(OfxImageEffectHandle e,int time){return frameIndependentHost()||spanishWindow(e,time);}
 // Key of a cleaned frame in the shared cache (the engine picture, without strokes).
 std::string cleanKeyFor(Instance&i,const std::string&identity,const std::array<int,2>&range,int w,int h,int encoding,bool windowed,int time){
  std::ostringstream ck;ck<<i.id<<'|'<<i.generation<<'|'<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<"|enc"<<encoding<<(windowed?"|spanish-window":"")<<"|frame"<<time;return ck.str();
@@ -1159,7 +1175,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   std::string identity;adr_controls c=readControls(i,time,identity);const Settings st=readSettings(i,time);if(st.encoding)c.extended_range=1;
   if(i.prepareRequested)prepareShot(e,i);
   // Windowed Spanish output is kept apart from full-shot output in the shared cache.
-  const bool windowed=spanishWindow(e,time);i.frameW=w;i.frameH=h;
+  const bool windowed=windowedRender(e,time);i.frameW=w;i.frameH=h;
   std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"");
   const int sourceKind=paint_ui::getInt(e,"paint_source_kind");
   const bool prepared=sourceKind!=0;
@@ -1549,7 +1565,8 @@ ss(p,kOfxPropLabel,ADR_PLUGIN_LABEL);ss(p,kOfxImageEffectPluginPropGrouping,"Fab
   const int t=frameTime(in);auto&i=instance(e);const auto r=sourceRange(i);
   double v[2]={double(t),double(t)};
   if(t>=r[0]&&t<=r[1]&&(i.prepareRequested||(paint_ui::getInt(e,"paint_source_kind")==0&&!untouchedSpanish(e,t)))){
-   if(spanishWindow(e,t)){if(!nativeScale(in)||!spanishCleanCached(e,t)){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}}
+   if(frameIndependentHost()){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}
+   else if(spanishWindow(e,t)){if(!nativeScale(in)||!spanishCleanCached(e,t)){v[0]=std::max(r[0],t-kSpanishBack);v[1]=std::min(r[1],t+kSpanishAhead);}}
    else{v[0]=r[0];v[1]=i.prepareRequested||i.calculateRequested||i.recoveryState==Instance::Queued||i.recoveryState==Instance::Running?r[1]:std::min(r[1],t+4);}
   }
   {const double now[2]={double(t),double(t)};prop->propSetDoubleN(out,"OfxImageClipPropFrameRange_Original",2,now);}
