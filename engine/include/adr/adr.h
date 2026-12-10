@@ -98,6 +98,18 @@ ADR_API int adr_sequence_skip(adr_sequence* sequence, char* error, int error_byt
 /* Writes the next output frame; returns its index or -1 when unavailable. */
 ADR_API int adr_sequence_pull(adr_sequence* sequence, float* rgb, size_t row_bytes, char* error,
                             int error_bytes);
+/* Optional external detection matte (for example from DART) for output frame
+ * `frame` (>= adr_sequence_next_output). mask: height rows of width bytes,
+ * top-down like the RGB frames, row_bytes apart. 0 keeps the pixel's own
+ * value; v > 0 reconstructs it from the motion-compensated neighbouring frames,
+ * blended with weight v/255. It replaces the engine's own repair decision for
+ * that frame only: motion analysis, motion history and other frames are
+ * unchanged, and frames without a matte use native detection. The engine moves
+ * unrepaired pixels by less than one 10-bit code; callers that need the exact
+ * source outside the matte composite it themselves. Released when the frame is
+ * output; a null mask clears it. Returns 0, or -1 on error. */
+ADR_API int adr_sequence_set_detection(adr_sequence* sequence, int frame, const unsigned char* mask, size_t row_bytes,
+                                       char* error, int error_bytes);
 
 /* ---- Auto recovery ---- */
 /* A small classifier that estimates, for every spot the cleaning changed,

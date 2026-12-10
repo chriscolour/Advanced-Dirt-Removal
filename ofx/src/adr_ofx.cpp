@@ -40,6 +40,7 @@
 #include "recovery_feedback.h"
 #include "frame_cache.h"
 #include "paint_cache.h"
+#include "dart_matte.h"
 #ifdef _WIN32
 #include <process.h>
 #include <direct.h>
@@ -465,6 +466,32 @@ std::array<int,2> sourceRange(Instance&i){
  double first=std::ceil(number(p,kOfxImageEffectPropFrameRange,0)),last=std::floor(number(p,kOfxImageEffectPropFrameRange,1));
  require(first>=-1e9&&last<=1e9&&first<=last&&last-first<1000000,"invalid source frame range");return {int(first),int(last)};
 }
+// DART detection (opt-in, off by default): frame-keyed defect mattes made
+// offline by tools/dart_masks.py replace this effect's own detection; the repair
+// stays the engine's motion-compensated fill. See docs/DART.md.
+struct DartSettings{bool on=false;std::string folder;long long offset=0;double threshold=.5;int grow=1;};
+DartSettings readDart(Instance&i,double time){
+ DartSettings d;int on=0;
+ if(params->paramGetValueAtTime(i.parameters.at("dart_detection"),time,&on)!=kOfxStatOK||!on)return d;
+ d.on=true;char*text=nullptr;
+ if(params->paramGetValueAtTime(i.parameters.at("dart_folder"),time,&text)==kOfxStatOK&&text)d.folder=text;
+ int offset=0;if(params->paramGetValueAtTime(i.parameters.at("dart_frame_offset"),time,&offset)==kOfxStatOK)d.offset=offset;
+ double threshold=.5;if(params->paramGetValueAtTime(i.parameters.at("dart_threshold"),time,&threshold)==kOfxStatOK&&std::isfinite(threshold))d.threshold=std::clamp(threshold,.01,.99);
+ int grow=1;if(params->paramGetValueAtTime(i.parameters.at("dart_grow"),time,&grow)==kOfxStatOK)d.grow=std::clamp(grow,0,16);
+ return d;
+}
+// Part of every cleaning key while DART is on (nothing when off, so native keys
+// and saved recovery folders are unchanged). The producer rewrites
+// dart_masks.json on every run, so regenerated mattes never reuse a clean.
+std::string dartIdentity(const DartSettings&d){
+ if(!d.on)return "";
+ std::string manifest="none";
+ {std::ifstream f(std::filesystem::u8path(d.folder)/"dart_masks.json",std::ios::binary);
+  if(f){const std::string bytes((std::istreambuf_iterator<char>(f)),std::istreambuf_iterator<char>());adr_tools::Sha256 sh;sh.update(bytes.data(),bytes.size());manifest=sh.hex().substr(0,16);}}
+ std::ostringstream out;out.precision(17);
+ out<<"dart=1;dart_folder="<<d.folder<<";dart_offset="<<d.offset<<";dart_threshold="<<float(d.threshold)<<";dart_grow="<<d.grow<<";dart_manifest="<<manifest<<';';
+ return out.str();
+}
 adr_controls readControls(Instance&i,double time,std::string&identity){
  adr_controls c;adr_controls_default(&c);std::ostringstream out;out.precision(17);
  for(auto&k:controls){
@@ -479,6 +506,7 @@ adr_controls readControls(Instance&i,double time,std::string&identity){
    if(n=="repair_amount")c.repair_amount=f;else if(n=="analysis_detail")c.analysis_detail=f;else if(n=="sensitivity")c.sensitivity=f;
    else if(n=="motion_guard")c.motion_guard=f;else if(n=="shot_guard")c.shot_guard=f;else if(n=="blend_amount")c.blend_amount=f;}
  }
+ out<<dartIdentity(readDart(i,time));
  identity=out.str();return c;
 }
 // Packs a fetched source frame as top-down float RGB and validates it.
@@ -618,6 +646,7 @@ std::array<int,4> renderWindow(OfxImageEffectHandle e,OfxPropertySetHandle in,co
 // the chosen confidence. The Mask input edits it: unpainted areas follow the matte,
 // white strokes give the original back, black strokes keep the repair.
 const char*const spanishRecoveryError="Auto recovery cannot be used with Spanish dirt removal. Set Auto recovery to Off, or turn Spanish dirt removal off.";
+const char*const dartRecoveryError="Auto recovery cannot be used with DART detection: its model scores repairs chosen by this effect's own detection. Set Auto recovery to Off, or turn DART detection off.";
 const char*const encodingChoices[]={"Video","Cineon log"};
 const char*const recoveryModeChoices[]={"Off","On"};
 const char*const maskModeChoices[]={"Recovery","Spanish dirt removal"};
@@ -639,6 +668,11 @@ const Extra extras[]={
  {"cleaning_default_load","Load my default","Load this user's saved cleaning settings for the selected method into this node. Other mode settings and shared controls are kept.","cleaning_defaults_group",ExtraButton,0,0,0},
  {"cleaning_default_factory","Use factory settings","Restore the selected method's factory cleaning settings in this node. Saved user defaults are kept; use Save as my default to replace them.","cleaning_defaults_group",ExtraButton,0,0,0},
  {"cleaning_default_status","Defaults","Feedback for the selected method's user defaults.","cleaning_defaults_group",ExtraString,0,0,0},
+ {"dart_detection","DART detection","Off (default): this effect finds the dirt. On: repair only where the DART matte of the frame marks damage, using the same motion-compensated repair from neighbouring frames. Detection controls then do not choose what is repaired. A frame without a matte file is left unrepaired. Mattes come from tools/dart_masks.py.","dart_group",ExtraBool,0,0,1},
+ {"dart_folder","DART matte folder","Folder of frame-<N>.pgm mattes written by tools/dart_masks.py. N is the host frame number plus Frame offset.","dart_group",ExtraString,0,0,0},
+ {"dart_frame_offset","Frame offset","Added to the host frame number to name the matte file, e.g. when the frames given to DART were numbered from another start.","dart_group",ExtraInt,0,-10000000,10000000},
+ {"dart_threshold","Threshold","Repair pixels whose DART defect probability is at least this.","dart_group",ExtraDouble,.5,.01,.99},
+ {"dart_grow","Grow (px)","Widen the thresholded matte by this many pixels to cover the soft edges of each defect.","dart_group",ExtraInt,1,0,16},
  {"view","View","Restored: the result. Red difference: grey picture with every repair in red. True difference: the change, amplified. Auto recovery matte: where auto recovery gives back the original.",nullptr,ExtraChoice,0,0,3,viewChoices,4},
  {"difference_threshold","Difference threshold (%)","Red difference: changes smaller than this are not shown in red. The engine moves unrepaired pixels by less than one 10-bit code, so 0.1% shows only real repairs.","view_group",ExtraDouble,.1,0,100},
  {"red_intensity","Red difference intensity","Brightness of the red highlights.","view_group",ExtraDouble,8,0,100},
@@ -675,7 +709,7 @@ void defineExtraParam(OfxParamSetHandle ps,const Extra&x,const char*parent,const
   }
 }
 void defineExtraParams(OfxParamSetHandle ps,const char*group){
- if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Recovery":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
+ if(group){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,group,&p),"define group");ss(p,kOfxPropLabel,!std::strcmp(group,"auto_recovery_group")?"Recovery":!std::strcmp(group,"dart_group")?"DART detection (experimental)":"View options");si(p,kOfxParamPropGroupOpen,!std::strcmp(group,"auto_recovery_group"));}
  for(auto&x:extras){const bool top=!x.group;if(group?(top||std::strcmp(x.group,group)):!top)continue;defineExtraParam(ps,x,x.group);}
 }
 void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
@@ -691,6 +725,7 @@ void defineUserDefaults(OfxParamSetHandle ps,const char*parent=nullptr){
 void definePages(OfxParamSetHandle ps,bool paintHost){
  std::vector<std::string> cleaning={"encoding","view"};
  for(auto&c:controls)if(std::strcmp(c.name,"enabled"))cleaning.push_back(c.name);
+ for(auto&x:extras)if(x.group&&!std::strcmp(x.group,"dart_group"))cleaning.push_back(x.name);
  if(paintHost)for(auto&x:extras)if(x.group&&!std::strcmp(x.group,"cleaning_defaults_group"))cleaning.push_back(x.name);
  std::vector<std::string> recovery={"recovery_calculate","recovery_status","auto_recovery","recovery_confidence","recovery_folder"};
  if(!paintHost)recovery.insert(recovery.begin(),"mask_mode");
@@ -721,7 +756,7 @@ void defineControlPresentation(OfxParamSetHandle ps){
    if(c.group&&definedGroups.insert(c.group).second)for(auto&g:groups)if(!std::strcmp(g.name,c.group)){OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,g.name,&p),"define group");ss(p,kOfxPropLabel,g.label);si(p,kOfxParamPropGroupOpen,!std::strcmp(g.name,"detection"));}
    defineCleaningControl(ps,c,c.group);
   }
-  defineUserDefaults(ps);defineExtraParams(ps,"view_group");definePages(ps,false);return;
+  defineUserDefaults(ps);defineExtraParams(ps,"dart_group");defineExtraParams(ps,"view_group");definePages(ps,false);return;
  }
  auto group=[&](const char*name,const char*label,bool open,const char*parent=nullptr){
   OfxPropertySetHandle p;check(params->paramDefine(ps,kOfxParamTypeGroup,name,&p),"define group");
@@ -739,6 +774,8 @@ void defineControlPresentation(OfxParamSetHandle ps){
  }
  group("auto_recovery_group","Auto recovery",false,cleaningGroup);
  for(auto name:{"auto_recovery","recovery_confidence","recovery_calculate","recovery_status","recovery_request","recovery_folder","cleaning_profiles"})extra(name,"auto_recovery_group");
+ group("dart_group","DART detection (experimental)",false,cleaningGroup);
+ for(auto&x:extras)if(x.group&&!std::strcmp(x.group,"dart_group"))defineExtraParam(ps,x,"dart_group");
  defineUserDefaults(ps,cleaningGroup);
  group("paint_group","Paint",true);
  extra("mask_mode","paint_group");
@@ -997,6 +1034,7 @@ struct RecoveryProgress {
 void calculateShot(OfxImageEffectHandle e,Instance&i){
  const auto t0=std::chrono::steady_clock::now();
  auto range=sourceRange(i);const int count=range[1]-range[0]+1;
+ require(!readDart(i,range[0]).on,dartRecoveryError,kOfxStatFailed);
  std::array<int,4> bounds;int w,h;{Image first(i.source,range[0],e,"auto recovery");bounds=first.b;w=first.width();h=first.height();}
  require(w>=256&&w<=16384&&h>=256&&h<=16384,"Advanced Dirt Removal needs full frames of 256 to 16384 pixels per side");
  std::string identity;adr_controls c=readControls(i,range[0],identity);const Settings s=readSettings(i,range[0]);if(s.encoding)c.extended_range=1;
@@ -1164,6 +1202,8 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
  const double sx=number(in,kOfxImageEffectPropRenderScale,0),sy=number(in,kOfxImageEffectPropRenderScale,1);
  require(sx>0&&sx<=1&&sy>0&&sy<=1,"Invalid render scale");
  if(sx!=1.||sy!=1.){
+  // DART mattes are made for the full-resolution frame and are never scaled.
+  if(readDart(i,frameTime(in)).on)return renderPreviewPassThrough(e,in,i,"DART detection cleans full-resolution renders only");
   if(!frameIndependentHost())return renderPreview(e,in,i,sx,sy);
   if(thumbnailRender(in))return renderPreviewPassThrough(e,in,i,"thumbnail");
   try{return renderPreview(e,in,i,sx,sy);}
@@ -1198,6 +1238,27 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   std::ostringstream key;key<<identity<<'|'<<range[0]<<'|'<<range[1]<<'|'<<w<<'x'<<h<<'|'<<i.generation<<"|enc"<<st.encoding<<(windowed?"|spanish-window":"");
   const int sourceKind=paint_ui::getInt(e,"paint_source_kind");
   const bool prepared=sourceKind!=0;
+  // DART detection: this frame's matte decides what the engine repairs. A
+  // missing or empty matte leaves the frame exactly as the source; a matte that
+  // cannot be used (unreadable, malformed, other geometry) fails the render.
+  const DartSettings dart=readDart(i,time);std::vector<uint8_t> dartMatte;bool dartBypass=false;
+  if(dart.on){
+   require(!prepared,"DART detection cleans this clip only: set the source to Clean this clip",kOfxStatFailed);
+   require(!st.mode,dartRecoveryError,kOfxStatFailed);
+   require(!dart.folder.empty(),"DART detection: choose the DART matte folder",kOfxStatFailed);
+   require(!std::filesystem::exists(std::filesystem::u8path(dart.folder)/".dart-writing"),"DART detection: matte export is running or was interrupted. Finish the export or choose a completed matte folder.",kOfxStatFailed);
+   const auto path=dart_matte::file(dart.folder,(long long)time+dart.offset);dart_matte::Matte m;bool found=false;
+   try{found=dart_matte::load(path,w,h,m);if(found)dartMatte=dart_matte::binarize(m,dart.threshold,dart.grow);}
+   catch(const std::runtime_error&ex){throw Error(kOfxStatFailed,ex.what());}
+   const bool empty=found&&std::none_of(dartMatte.begin(),dartMatte.end(),[](uint8_t v){return v!=0;});
+   dartBypass=!found||empty;
+   if(!found){
+    const std::string text="DART detection: no matte for frame "+std::to_string(time)+" ("+path.u8string()+"); frame left unrepaired. Check the folder and Frame offset.";
+    adrlog::warn(i.label()+" "+text);
+    if(persistentMessages)persistentMessages->setPersistentMessage(e,kOfxMessageWarning,"adr","%s",text.c_str());
+   }else if(empty)adrlog::info(i.label()+" DART matte for frame "+std::to_string(time)+" marks no damage at threshold "+std::to_string(dart.threshold)+"; frame left unrepaired");
+   if(dartBypass)dartMatte.clear();
+  }
   if(!prepared&&st.mode&&st.maskMode!=2&&i.calculateRequested.exchange(false)){
    try{calculateShot(e,i);}catch(const Error&ex){i.recoveryState=std::strstr(ex.what(),"render aborted")?Instance::Cancelled:Instance::Failed;syncRecoveryFeedback(i);throw;}catch(...){i.recoveryState=Instance::Failed;syncRecoveryFeedback(i);throw;}
   }
@@ -1210,9 +1271,10 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
   const auto strokes=frameStrokes(i,time);
   const bool painted=paint::anyOn(strokes,time);
   const bool builtInBrush=paintHost()&&(paintOn||!strokes.strokes.empty());
-  const bool skipCleaning=!prepared&&st.maskMode==2&&builtInBrush&&!painted;
+  const bool skipCleaning=(!prepared&&st.maskMode==2&&builtInBrush&&!painted)||dartBypass;
   // A changed key (controls, encoding, source, cleaning route) restarts the
-  // engine, except on untouched Spanish frames, which never use it.
+  // engine, except on untouched Spanish frames and frames without a DART
+  // matte, which never use it.
   if(!prepared&&!skipCleaning&&key.str()!=i.key){if(std::getenv("ADR_DEBUG")&&!i.key.empty())std::fprintf(stderr,"adr key change instance=%p\n",(void*)&i);i.close();traceWhat="render";}
   if(painted)require(strokes.width==w&&strokes.height==h,"The picture size changed since these strokes were painted ("+std::to_string(strokes.width)+"x"+std::to_string(strokes.height)+", now "+std::to_string(w)+"x"+std::to_string(h)+")");
   if(!paintOn)i.recentClear();
@@ -1309,7 +1371,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    // replace or pollute the cleaned-frame cache; a later stroke still needs
    // the genuine cleaned picture. Diagnostic views use this same original.
    packSource(i,e,source,time,w,h,working,currentFetchMs);traceWhat="untouched";
-   adrlog::info(i.label()+" Spanish frame "+std::to_string(time)+": no active strokes; current source only, cleaning engine bypassed");
+   adrlog::info(i.label()+(dartBypass?" DART frame ":" Spanish frame ")+std::to_string(time)+(dartBypass?": no damage to repair":": no active strokes")+"; current source only, cleaning engine bypassed");
   }else if(i.cachedFrame!=time){
    char error[2048]={};
    if(windowed){
@@ -1319,6 +1381,7 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     const int first=std::max(range[0],time-kSpanishBack),last=std::min(range[1],time+kSpanishAhead),target=time-first;
     std::unique_ptr<adr_sequence,void(*)(adr_sequence*)> seq(adr_sequence_create(context(),&c,w,h,last-first+1,error,sizeof(error)),adr_sequence_destroy);
     require(seq!=nullptr,std::string("Advanced Dirt Removal sequence: ")+error,kOfxStatFailed);
+    if(!dartMatte.empty())require(adr_sequence_set_detection(seq.get(),target,dartMatte.data(),size_t(w),error,sizeof(error))==0,std::string("DART detection: ")+error,kOfxStatFailed);
     i.key=key.str();i.first=range[0];
     if(hashLogDir())hashLog("window "+std::to_string(w)+"x"+std::to_string(h)+" first="+std::to_string(first)+" last="+std::to_string(last)+" target="+std::to_string(time)+" key="+i.key);
     i.scratch.resize(size_t(w)*h*3);std::vector<float> rgb,raw,lin;
@@ -1364,6 +1427,9 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
     if(hashLogDir())hashLog("seq "+std::to_string(w)+"x"+std::to_string(h)+" first="+std::to_string(range[0])+" count="+std::to_string(count)+" resume="+std::to_string(index)+" engine="+engineBackend+" rcpss="+(adr_reciprocal_table()?adr_reciprocal_table():"?")+" key="+i.key);
     if(std::getenv("ADR_DEBUG"))std::fprintf(stderr,"adr seek instance=%p time=%d resume=%d\n",(void*)&i,time,adr_sequence_next_output(i.sequence));
    }
+   // Only this frame's matte is set: other frames' mattes never change motion
+   // history, so the result does not depend on the order frames are rendered.
+   if(!dartMatte.empty())require(adr_sequence_set_detection(i.sequence,index,dartMatte.data(),size_t(w),error,sizeof(error))==0,std::string("DART detection: ")+error,kOfxStatFailed);
    std::vector<float> rgb;
    for(int next=adr_sequence_next_output(i.sequence);next>=0&&next<=index;next=adr_sequence_next_output(i.sequence)){
     require(!fx->abort(e),"render aborted",kOfxStatFailed);
@@ -1425,11 +1491,14 @@ OfxStatus render(OfxImageEffectHandle e,OfxPropertySetHandle in){
    // including frames without a stroke and while editing is switched off.
    const bool haveMask=sourceKind!=1&&!builtInBrush&&readMask(i,time,w,h,source.b,mm,ms);  // with Additional source the mask input may carry the original
    // Spanish dirt removal with nothing painted leaves the picture unrepaired.
-   const bool active=prepared||st.encoding||st.mode||haveMask||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0;
+   const bool active=prepared||st.encoding||st.mode||haveMask||painted||st.maskMode==2||st.rect||st.frames||st.amount<1||st.view!=0||!dartMatte.empty();
    if(active){
     std::vector<float> fetchedSource;const std::vector<float>* sourcePixels=prepared?original.get():skipCleaning?&working:haveCurrentSource?&currentSource:nullptr;
     if(!sourcePixels){packSource(i,e,source,time,w,h,fetchedSource,currentFetchMs);sourcePixels=&fetchedSource;}const auto&src=*sourcePixels;
     std::vector<float> enc;const float*rep=pixels;if(st.encoding&&!skipCleaning&&!prepared){cineonDelta(src,*i.cached,enc);rep=enc.data();}
+    // DART: exactly the source outside the matte (the engine moves unrepaired
+    // pixels by up to one 10-bit code), the engine's repair inside it.
+    std::vector<float> dartRep;if(!dartMatte.empty()){dart_matte::keepSourceOutside(src,rep,dartMatte,dartRep);rep=dartRep.data();}
     std::vector<uint8_t> matte;
     if(st.mode&&st.maskMode==2)throw Error(kOfxStatFailed,spanishRecoveryError);  // shown by the host as a render error
     if(st.mode&&st.maskMode!=2){  // Spanish dirt removal repairs only inside the mask: nothing to give back

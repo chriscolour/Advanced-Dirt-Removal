@@ -13,7 +13,8 @@
 
   python3 tools/check_release.py build [--backends metal,opencl,cpu] [--build-dir DIR]
       Configure and build with CMake, then check the engine against
-      tests/engine_hashes.json on each backend and run the OFX contract test.
+      tests/engine_hashes.json on each backend and run the OFX contract and
+      DART detection tests.
 """
 from __future__ import annotations
 
@@ -163,6 +164,7 @@ def cmd_build(a) -> int:
     exe = '.exe' if platform.system() == 'Windows' else ''
     bench = next(build.rglob(f'adr_bench{exe}'))
     contract = next(build.rglob(f'adr_ofx_contract{exe}'))
+    dart = next(build.rglob(f'adr_dart_test{exe}'))
     expected = json.loads((ROOT / 'tests' / 'engine_hashes.json').read_text())
     failures = 0
     for backend in a.backends:
@@ -188,6 +190,11 @@ def cmd_build(a) -> int:
                            capture_output=True, text=True)
         failures += r.returncode != 0
         print(f"{backend:7s} OFX contract           {'ok' if r.returncode == 0 else 'FAILED'}", flush=True)
+        if r.returncode:
+            print((r.stdout + r.stderr)[-2000:])
+        r = subprocess.run([str(dart), backend], capture_output=True, text=True)
+        failures += r.returncode != 0
+        print(f"{backend:7s} DART detection         {'ok' if r.returncode == 0 else 'FAILED'}", flush=True)
         if r.returncode:
             print((r.stdout + r.stderr)[-2000:])
     print(f'build: {"passed" if not failures else f"{failures} failures"}')

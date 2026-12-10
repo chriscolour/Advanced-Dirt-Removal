@@ -135,6 +135,28 @@ void Sequence::load(const Buffer& rgb) {
   device_.flush();
 }
 
+void Sequence::set_detection(int frame, const uint8_t* mask, size_t row_bytes) {
+  if (frame < output_ || frame >= count_) throw Error("External detection: frame is not one still to be output");
+  if (!mask) {
+    external_.erase(frame);
+    return;
+  }
+  if (row_bytes < size_t(w_)) throw Error("External detection: row_bytes is smaller than the width");
+  // Analysis planes and features are bottom-up; the matte arrives top-down.
+  std::vector<uint8_t> repair(size_t(w_) * h_), preserve(size_t(w_) * h_);
+  for (int y = 0; y < h_; ++y) {
+    const uint8_t* row = mask + row_bytes * size_t(h_ - 1 - y);
+    for (int x = 0; x < w_; ++x) {
+      repair[size_t(y) * w_ + x] = row[x];
+      preserve[size_t(y) * w_ + x] = uint8_t(255 - row[x]);
+    }
+  }
+  RepairMaskOverride masks;
+  masks.repair = upload(device_, DType::u8, {h_, w_}, repair.data());
+  masks.preserve = upload(device_, DType::u8, {h_, w_}, preserve.data());
+  external_[frame] = std::move(masks);
+}
+
 void Sequence::advance() {
   const int frame = next_motion_;
   if (store_ && !store_->checkpoints.count(frame)) {
@@ -239,8 +261,12 @@ Tensor Sequence::render(int frame) {
       reference_features.push_back(frames_.at(frame + k).features);
       refined_vectors.push_back(refined.at(k));
     }
+    // An external matte replaces only the repair decision; the native
+    // detection above still guides the dirt-aware motion refinement.
+    auto external = external_.find(frame);
     FloatRepair repair = repair_float_frame(device_, current.features, reference_features, refined_vectors, offsets,
-                                            detection, current.prepared, references, controls_);
+                                            detection, current.prepared, references, controls_,
+                                            external == external_.end() ? nullptr : &external->second);
     finish_rgb(device_, repair.output, current.original.buf, h_, w_, controls_, output.buf);
     profile().mark(device_, "repair");
   }
@@ -248,6 +274,7 @@ Tensor Sequence::render(int frame) {
 }
 
 void Sequence::finish(int frame) {
+  external_.erase(external_.begin(), external_.upper_bound(frame));
   if (controls_.enabled) {
     motions_.erase(frame);
     const int keep = std::max(0, frame - 1);
