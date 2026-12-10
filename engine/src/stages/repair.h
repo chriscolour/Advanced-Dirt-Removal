@@ -20,12 +20,23 @@ struct FloatRepair {
   Tensor preservation_mask;  // (H,W) uint8
 };
 
+// External detection (for example a DART matte): the repair decision for one
+// frame, in the engine's bottom-up analysis orientation. repair: (H,W) uint8,
+// nonzero = reconstruct the pixel from the motion-compensated references.
+// preserve: (H,W) uint8 blend weight of the original (255 keeps it, 0 takes
+// the reconstruction), as the native preservation mask.
+struct RepairMaskOverride {
+  Tensor repair, preserve;
+};
+
 // repair_float_frame. reference_features/refined follow reference_offsets.
+// With override_masks the native repair and preservation masks are not built;
+// motion compensation and reconstruction are unchanged.
 FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
                                const std::vector<Tensor>& reference_features, const std::vector<Tensor>& refined,
                                const std::vector<int>& reference_offsets, const FrameDetection& detection,
                                const Prepared& current, const std::vector<const Prepared*>& references,
-                               const Controls& controls);
+                               const Controls& controls, const RepairMaskOverride* override_masks = nullptr);
 
 // float_features_to_rgb + limit_float_repair_contrast per channel (when
 // blend_repairs) and the final vertical flip. original: top-down source

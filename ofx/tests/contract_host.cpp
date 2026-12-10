@@ -154,7 +154,7 @@ int main(int argc,char**argv){
  verify(rejectedMetalSupport>=2,"CPU-only host rejects optional GPU extensions without preventing discovery");
 #endif
  rejectMetalSupport=false;verify(plugin->mainEntry(kOfxActionDescribe,handle,nullptr,nullptr)==kOfxStatOK,"GPU-capable descriptor also accepted");
- verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==78,"all controls, groups and pages exposed");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
+ verify(plugin->mainEntry(kOfxImageEffectActionDescribeInContext,handle,ip,nullptr)==0,"context");verify(e.parameters.size()==84,"all controls, groups and pages exposed");for(auto name:{"dart_detection","dart_folder","dart_frame_offset","dart_threshold","dart_grow"})verify(e.parameters.at(name).props.strings[kOfxParamPropParent]==std::vector<std::string>{"dart_group"},"DART controls grouped");verify(e.parameters.at("dart_detection").props.ints[kOfxParamPropDefault]==std::vector<int>{0},"DART detection is off by default");verify(e.parameters.count("page_paint")==0&&e.parameters["paint"].props.ints[kOfxParamPropSecret]==std::vector<int>{1}&&e.parameters["paint_tool"].props.ints[kOfxParamPropSecret]==std::vector<int>{1},"viewer painting hidden outside Resolve");verify(e.props.pointers.count(kOfxImageEffectPluginPropOverlayInteractV1)==0,"no viewer overlay outside Resolve");for(auto pg:{"page_cleaning","page_recovery","page_view"})verify(e.parameters.count(pg)==1,"inspector page defined");for(auto g:{"detection","processing","safeguards"})verify(e.parameters.count(g)==1,"control group defined");verify(e.parameters["sensitivity"].props.strings[kOfxParamPropParent]==std::vector<std::string>{"detection"},"controls are grouped");verify(plugin->mainEntry(kOfxActionCreateInstance,handle,nullptr,nullptr)==0,"create");
  // Compact Resolve presentation preserves every existing value/type/range/choice.
  // The normal-host descriptor is an independent ordering of the same controls.
  {
@@ -1034,6 +1034,54 @@ int main(int argc,char**argv){
   for(const auto&[name,parameter]:nativeParameters)e.parameters.at(name)=parameter;
   setDoubleN(ip,kOfxImageEffectPropRenderScale,2,scale);setIntN(ip,kOfxImageEffectPropRenderWindow,4,bounds);renderFrame(0);
   std::cout<<"proxy: anisotropic tiny/viewer Recovery and Spanish endpoints, alpha, native history isolation, live cleaning and native return passed\n";
+ }
+ // DART detection through the entry point: a frame's matte replaces detection
+ // there, everything outside it is exactly the source, a missing matte leaves
+ // the frame untouched, the render order does not matter, a matte of another
+ // size fails loudly, and turning DART off gives the native output again.
+ {
+  const auto dartFolder=logFolder/"dart-mattes";std::filesystem::create_directories(dartFolder);
+  auto writeMatte=[&](int frame,int mw,int mh,const std::vector<uint8_t>&v){std::ofstream f(dartFolder/("frame-"+std::to_string(frame)+".pgm"),std::ios::binary);f<<"P5\n"<<mw<<' '<<mh<<"\n255\n";f.write(reinterpret_cast<const char*>(v.data()),std::streamsize(v.size()));verify(bool(f),"write DART matte");};
+  // A box in the top-left quarter; matte rows are top-down, like the packed source.
+  std::vector<uint8_t> box(size_t(w)*h,0);for(int y=h/8;y<h/4;++y)for(int x=w/8;x<w/4;++x)box[size_t(y)*w+x]=255;
+  writeMatte(105,w,h,box);writeMatte(108,w,h,box);writeMatte(102,w,h,box);writeMatte(107,w/2,h,std::vector<uint8_t>(size_t(w/2)*h,255));
+  const auto saved=e.parameters;
+  setInt(H(e.parameters.at("dart_detection").props),kOfxParamPropDefault,0,1);
+  setString(H(e.parameters.at("dart_folder").props),kOfxParamPropDefault,0,dartFolder.u8string().c_str());
+  setInt(H(e.parameters.at("dart_grow").props),kOfxParamPropDefault,0,0);
+  auto dartRender=[&](int f){setDouble(ip,kOfxPropTime,0,f+100);Properties needed;verify(plugin->mainEntry(kOfxImageEffectActionGetFramesNeeded,handle,ip,H(needed))==kOfxStatOK,"DART frames needed");auto range=needed.doubles["OfxImageClipPropFrameRange_Source"];verify(range.size()==2,"DART declared interval");declaredFrameRange[0]=range[0];declaredFrameRange[1]=range[1];enforceFrameRange=true;return plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr);};
+  auto pixels=[&](int f){Image result(reinterpret_cast<OfxImageClipHandle>(&e.output),f+100);std::vector<float> v(size_t(w)*h*3);for(int y=0;y<h;++y)for(int x=0;x<w;++x)for(int c=0;c<3;++c)v[(size_t(y)*w+x)*3+c]=result.read(x,y,c);return v;};
+  auto sourceFrame=[&](int f){return std::vector<float>(sourcePixels.begin()+size_t(f)*w*h*3,sourcePixels.begin()+size_t(f+1)*w*h*3);};
+  // Inside the matte: the engine over the whole clip with this matte set for frame 5.
+  std::vector<float> expected(size_t(w)*h*3);
+  {std::string id;auto controls=readControls(instance(handle),105,id);char error[2048]={};
+   std::unique_ptr<adr_sequence,decltype(&adr_sequence_destroy)> reference(adr_sequence_create(context(),&controls,w,h,count,error,sizeof error),adr_sequence_destroy);verify(bool(reference),"DART reference sequence");
+   verify(adr_sequence_set_detection(reference.get(),5,box.data(),size_t(w),error,sizeof error)==0,"DART reference matte");
+   for(;;){const int f=adr_sequence_pull(reference.get(),expected.data(),size_t(w)*12,error,sizeof error);verify(f>=-1,"DART reference pull");if(f==5)break;if(f>=0)continue;const int next=adr_sequence_next_source(reference.get());verify(next>=0,"DART reference source");verify(adr_sequence_push(reference.get(),sourcePixels.data()+size_t(next)*w*h*3,size_t(w)*12,error,sizeof error)==0,"DART reference push");}}
+  verify(dartRender(5)==kOfxStatOK,"DART frame renders");
+  const auto first=pixels(5),src5=sourceFrame(5);size_t changed=0;
+  for(size_t k=0;k<box.size();++k)for(int c=0;c<3;++c){const float v=first[k*3+c];
+   if(box[k]){verify(v==expected[k*3+c],"DART: inside the matte, the engine's motion-compensated repair");changed+=v!=src5[k*3+c];}
+   else verify(v==src5[k*3+c],"DART: outside the matte, exactly the source");}
+  verify(changed>0,"DART: the matte repairs the synthetic clip");
+  // Later and earlier frames first, then this frame again: from the live
+  // sequence (motion-history checkpoints) and from a cold instance.
+  verify(dartRender(8)==kOfxStatOK&&dartRender(2)==kOfxStatOK,"DART renders out of order");
+  verify(dartRender(5)==kOfxStatOK&&pixels(5)==first,"DART: same bytes after rendering other frames");
+  instance(handle).close();verify(dartRender(5)==kOfxStatOK&&pixels(5)==first,"DART: same bytes from a cold instance");
+  // No matte: exactly the source, a warning in the log, no render error.
+  verify(dartRender(6)==kOfxStatOK&&pixels(6)==sourceFrame(6),"DART: a frame without a matte is exactly the source");
+  {std::ofstream(dartFolder/".dart-writing")<<"incomplete";
+   verify(dartRender(5)!=kOfxStatOK&&lastHostMessage.find("interrupted")!=std::string::npos,"DART: interrupted export fails before rendering");
+   std::filesystem::remove(dartFolder/".dart-writing");}
+  // A matte of another size is refused, never scaled.
+  verify(dartRender(7)!=kOfxStatOK&&lastHostMessage.find("never scaled")!=std::string::npos,"DART: a matte of another size fails the render");
+  setInt(H(e.parameters.at("auto_recovery").props),kOfxParamPropDefault,0,1);
+  verify(dartRender(5)!=kOfxStatOK&&lastHostMessage.find("DART")!=std::string::npos,"DART with auto recovery is refused");
+  for(const auto&[name,parameter]:saved)e.parameters.at(name)=parameter;
+  renderFrame(5);  // DART off: the native output, exactly as before
+  std::filesystem::remove_all(dartFolder);
+  std::cout<<"DART detection: matte replaces detection, exact source outside, order independence, missing and mis-sized mattes, native return passed\n";
  }
  setDouble(ip,kOfxPropTime,0,100.5);verify(plugin->mainEntry(kOfxImageEffectActionRender,handle,ip,nullptr)!=0,"fractional time rejected");
  verify(plugin->mainEntry(kOfxActionDestroyInstance,handle,nullptr,nullptr)==0,"destroy");verify(acquired==released,"all image handles released");verify(undeclaredFetches==0,"all source fetches inside actual render declaration");verify(plugin->mainEntry(kOfxActionUnload,nullptr,nullptr,nullptr)==0,"unload");

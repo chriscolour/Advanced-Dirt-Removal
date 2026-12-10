@@ -236,6 +236,18 @@ ADR_API int adr_sequence_pull(adr_sequence* s, float* rgb, size_t row_bytes, cha
     return -2;
   }
 }
+
+ADR_API int adr_sequence_set_detection(adr_sequence* s, int frame, const unsigned char* mask, size_t row_bytes,
+                                       char* error, int error_bytes) {
+  try {
+    std::lock_guard<std::mutex> lock(s->context->mutex);
+    s->sequence->set_detection(frame, mask, row_bytes);
+    return 0;
+  } catch (const std::exception& e) {
+    set_error(error, error_bytes, e.what());
+    return -1;
+  }
+}
 #endif
 
 ADR_API void adr_controls_default(adr_controls* c) {

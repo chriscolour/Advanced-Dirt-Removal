@@ -43,7 +43,7 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
                                const std::vector<Tensor>& reference_features, const std::vector<Tensor>& refined,
                                const std::vector<int>& reference_offsets, const FrameDetection& detection,
                                const Prepared& current, const std::vector<const Prepared*>& references,
-                               const Controls& controls) {
+                               const Controls& controls, const RepairMaskOverride* override_masks) {
   require(current_features.dtype == DType::f32 && current_features.shape.size() == 3 && current_features.dim(0) == 3,
           "repair_float_frame: expected three float32 feature planes");
   const int count = int(reference_offsets.size());
@@ -65,37 +65,46 @@ FloatRepair repair_float_frame(Device& device, const Tensor& current_features,
   std::stable_sort(repair_order.begin(), repair_order.end(),
                    [&](int a, int b) { return reference_offsets[a] < reference_offsets[b]; });
 
-  const std::pair<float, float> weights = controls.spread_weights(count);
   FloatRepair out;
-  Tensor spread;
-  if (controls.mode == 1) {
-    Tensor spreads[3], masks[3];
-    for (int c = 0; c < 3; ++c) {
-      std::vector<Tensor> aligned;
-      for (int k : combine_order) aligned.push_back(compensate_analysis(device, references[k]->rgb_planes, c, refined[k]));
-      TemporalCombine combined =
-          combine_bytes(device, channel_plane(device, current.rgb_planes, c), aligned, weights.first, weights.second);
-      Tensor noise = select0(device, detection.noise.noise, c);
-      Tensor mean = select0(device, detection.noise.trimmed_mean, c);
-      masks[c] = build_repair_mask(device, combined.centered_residual, noise, count, controls);
-      spreads[c] = condition_repair_spread(device, combined.temporal_spread, &mean, count);
-    }
-    spread = empty(device, DType::u8, {h, w});
-    out.repair_mask = empty(device, DType::u8, {h, w});
-    SizeParams p{h * w};
-    device.launch("repair_rgb_masks", grid1(size_t(h) * w), kGroup1,
-                  {spreads[0].b(), spreads[1].b(), spreads[2].b(), masks[0].b(), masks[1].b(), masks[2].b(),
-                   spread.b(), out.repair_mask.b()},
-                  p);
+  if (override_masks) {
+    for (const Tensor* m : {&override_masks->repair, &override_masks->preserve})
+      require(m->dtype == DType::u8 && m->shape == std::vector<int64_t>{h, w},
+              "repair_float_frame: external detection masks must be (H,W) uint8");
+    out.repair_mask = override_masks->repair;
+    out.preservation_mask = override_masks->preserve;
   } else {
-    std::vector<Tensor> aligned;
-    for (int k : combine_order) aligned.push_back(compensate_analysis(device, references[k]->planes, 0, refined[k]));
-    TemporalCombine combined =
-        combine_bytes(device, channel_plane(device, current.planes, 0), aligned, weights.first, weights.second);
-    spread = condition_repair_spread(device, combined.temporal_spread, &detection.noise.trimmed_mean, count);
-    out.repair_mask = build_repair_mask(device, combined.centered_residual, detection.noise.noise, count, controls);
+    const std::pair<float, float> weights = controls.spread_weights(count);
+    Tensor spread;
+    if (controls.mode == 1) {
+      Tensor spreads[3], masks[3];
+      for (int c = 0; c < 3; ++c) {
+        std::vector<Tensor> aligned;
+        for (int k : combine_order)
+          aligned.push_back(compensate_analysis(device, references[k]->rgb_planes, c, refined[k]));
+        TemporalCombine combined =
+            combine_bytes(device, channel_plane(device, current.rgb_planes, c), aligned, weights.first, weights.second);
+        Tensor noise = select0(device, detection.noise.noise, c);
+        Tensor mean = select0(device, detection.noise.trimmed_mean, c);
+        masks[c] = build_repair_mask(device, combined.centered_residual, noise, count, controls);
+        spreads[c] = condition_repair_spread(device, combined.temporal_spread, &mean, count);
+      }
+      spread = empty(device, DType::u8, {h, w});
+      out.repair_mask = empty(device, DType::u8, {h, w});
+      SizeParams p{h * w};
+      device.launch("repair_rgb_masks", grid1(size_t(h) * w), kGroup1,
+                    {spreads[0].b(), spreads[1].b(), spreads[2].b(), masks[0].b(), masks[1].b(), masks[2].b(),
+                     spread.b(), out.repair_mask.b()},
+                    p);
+    } else {
+      std::vector<Tensor> aligned;
+      for (int k : combine_order) aligned.push_back(compensate_analysis(device, references[k]->planes, 0, refined[k]));
+      TemporalCombine combined =
+          combine_bytes(device, channel_plane(device, current.planes, 0), aligned, weights.first, weights.second);
+      spread = condition_repair_spread(device, combined.temporal_spread, &detection.noise.trimmed_mean, count);
+      out.repair_mask = build_repair_mask(device, combined.centered_residual, detection.noise.noise, count, controls);
+    }
+    out.preservation_mask = preservation_mask(device, spread, count, controls);
   }
-  out.preservation_mask = preservation_mask(device, spread, count, controls);
 
   RepairFrameParams p{h, w, count, 2, 2, 2, 2};
   int* blocks[4] = {&p.block0, &p.block1, &p.block2, &p.block3};

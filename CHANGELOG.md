@@ -2,6 +2,15 @@
 
 Longer notes for each release are in [docs/RELEASE_NOTES.md](docs/RELEASE_NOTES.md).
 
+## Unreleased
+
+Added
+- **DART detection (experimental, off by default):** per-frame defect mattes
+  from the DART model, made offline with `tools/dart_masks.py`, replace the
+  effect's own detection; the repair is still the motion-compensated fill from
+  neighbouring frames, and pixels outside the matte stay exactly the source.
+  See [docs/DART.md](docs/DART.md).
+
 ## 2.1.0
 
 Added

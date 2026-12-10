@@ -8,6 +8,7 @@
 #include "controls.h"
 #include "stages/detect.h"
 #include "stages/motion.h"
+#include "stages/repair.h"
 #include "stages/stages.h"
 
 namespace adr {
@@ -58,6 +59,13 @@ class Sequence {
   // Advances past next_output() without rendering it: motion history and cut
   // state advance exactly as for a rendered frame. Returns the skipped index.
   int skip();
+  // External detection matte for output frame `frame` (>= next_output()):
+  // height rows of width bytes, top-down, row_bytes apart. 0 leaves a pixel to
+  // the original; v > 0 reconstructs it from the motion-compensated references
+  // and blends with weight v/255. It replaces the native repair decision for
+  // that frame only (motion analysis and history are unchanged) and is
+  // released when the frame is output. Null clears it.
+  void set_detection(int frame, const uint8_t* mask, size_t row_bytes);
 
   const SequenceStatistics& statistics() const { return stats_; }
   int width() const { return w_; }
@@ -88,6 +96,7 @@ class Sequence {
   std::map<int, Tensor> history_;  // per offset
   std::map<int, int> shots_;
   std::map<int, float> flash_scores_;
+  std::map<int, RepairMaskOverride> external_;  // bottom-up, per output frame
   std::shared_ptr<HistoryStore> store_;
   SequenceStatistics stats_;
 };

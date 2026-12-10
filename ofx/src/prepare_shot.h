@@ -13,6 +13,7 @@ void prepareShot(OfxImageEffectHandle e,Instance&i){
  };
  try{
   const auto range=sourceRange(i);const int count=range[1]-range[0]+1;
+  require(!readDart(i,range[0]).on,"Shot preparation uses this effect's own detection; turn DART detection off before preparing");
   feedback->total=count;feedback->phase=recovery_feedback::State::Running;update(0);
   const auto folder=paint_ui::getText(e,"prepare_folder");
   require(!folder.empty()&&!paint_source::fs::exists(paint_source::fs::u8path(folder)),"Preparation needs a new folder");
